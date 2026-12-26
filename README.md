@@ -1,6 +1,6 @@
 # Waydroid Stealth
 
-Minimal Waydroid hardening for apps that detect emulators, containers, or cloud device farms. It applies a device profile, spoofs the container's `/proc/cmdline` and `/proc/cpuinfo`, disables the native bridge, and filters container keywords from `getprop` for normal app UIDs.
+Minimal Waydroid spoof and hardening for apps that detect emulators, containers, or cloud device farms. It applies a device profile, spoofs the container's `/proc/cmdline` and `/proc/cpuinfo`, disables the native bridge, and filters container keywords from `getprop` for normal app UIDs.
 
 ## Requirements
 
