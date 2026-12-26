@@ -1,0 +1,1606 @@
+#!/usr/bin/env python3
+"""Waydroid Stealth: hide a Waydroid container from app-side environment checks.
+
+The tool applies a device property profile, generates fake /proc/cmdline and
+/proc/cpuinfo files, disables the native bridge, and installs a getprop wrapper
+that hides container/device-farm keywords from normal app UIDs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import configparser
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+
+VERSION = "1.0.0"
+PROGRAM = "waydroid-stealth"
+DEFAULT_PROFILE = Path(__file__).resolve().parent / "profile.conf"
+
+# Properties that should not exist in an emulator/container environment.  The
+# native-bridge property is special: it is kept in waydroid.cfg with an empty
+# value, while its build.prop definitions are removed altogether.
+EMULATOR_PROPERTIES = frozenset(
+    {
+        "ro.dalvik.vm.native.bridge",
+        "ro.enable.native.bridge.exec",
+        "ro.kernel.qemu",
+        "ro.boot.qemu",
+        "ro.kernel.android.qemud",
+        "ro.kernel.qemu.gles",
+        "qemu.sf.lcd_density",
+        "qemu.hw.mainkeys",
+        "qemu.sf.fake_camera",
+        "init.svc.qemud",
+        "init.svc.qemu-props",
+    }
+)
+CFG_REMOVE_PROPERTIES = EMULATOR_PROPERTIES - {"ro.dalvik.vm.native.bridge"}
+
+REQUIRED_PROPERTIES = (
+    "ro.product.brand",
+    "ro.product.manufacturer",
+    "ro.product.model",
+    "ro.product.device",
+    "ro.product.name",
+    "ro.product.board",
+    "ro.build.id",
+    "ro.build.fingerprint",
+    "ro.build.type",
+    "ro.build.tags",
+    "ro.hardware",
+    "ro.bootloader",
+    "ro.bootmode",
+    "ro.serialno",
+    "ro.boot.verifiedbootstate",
+    "ro.boot.flash.locked",
+    "ro.product.cpu.abi",
+    "ro.product.cpu.abi2",
+)
+CMDLINE_PROPERTIES = (
+    "ro.hardware",
+    "ro.bootloader",
+    "ro.bootmode",
+    "ro.serialno",
+    "ro.boot.verifiedbootstate",
+    "ro.boot.flash.locked",
+)
+
+TEMPLATE_CANDIDATES = (
+    Path("/usr/lib/waydroid/data/configs/config_base"),
+    Path("/usr/share/waydroid/data/configs/config_base"),
+    Path("/usr/local/share/waydroid/data/configs/config_base"),
+)
+
+LXC_MARKER = "# waydroid-stealth: proc spoof mounts"
+PROFILE_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+KEYWORD_RE = re.compile(r"^[a-z0-9._-]+$")
+PRODUCT_PARTITION_KEY_RE = re.compile(
+    r"^ro\.product\.([a-z0-9_]+)\.(brand|device|manufacturer|name|model)$"
+)
+BUILD_PARTITION_KEY_RE = re.compile(
+    r"^ro\.([a-z0-9_]+)\.build\."
+    r"(date|date\.utc|version\.incremental|user|host|fingerprint|type|tags|"
+    r"flavor|description)$"
+)
+
+
+class StealthError(RuntimeError):
+    """A user-facing failure."""
+
+
+def info(message: str) -> None:
+    print(f"[*] {message}")
+
+
+def success(message: str) -> None:
+    print(f"[+] {message}")
+
+
+def warn(message: str) -> None:
+    print(f"[!] {message}", file=sys.stderr)
+
+
+def fail(message: str) -> None:
+    raise StealthError(message)
+
+
+def run_command(command: list[str]) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            command,
+            text=True,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except FileNotFoundError:
+        fail(f"Required command not found: {command[0]}")
+    except OSError as exc:
+        fail(f"Could not run {command[0]}: {exc}")
+
+
+class Profile:
+    """The device profile and getprop filter configuration."""
+
+    def __init__(
+        self,
+        path: Path,
+        properties: dict[str, str],
+        keywords: list[str],
+        cpuinfo_hardware: str,
+    ) -> None:
+        self.path = path
+        self.properties = properties
+        self.keywords = keywords
+        self.cpuinfo_hardware = cpuinfo_hardware
+
+    @classmethod
+    def load(cls, path: Path) -> "Profile":
+        if not path.is_file():
+            fail(f"Profile not found: {path}")
+
+        parser = configparser.ConfigParser(
+            interpolation=None,
+            strict=False,
+            empty_lines_in_values=False,
+        )
+        parser.optionxform = str  # type: ignore[assignment]
+        try:
+            parser.read(path, encoding="utf-8")
+        except (configparser.Error, OSError, UnicodeError) as exc:
+            fail(f"Could not read profile {path}: {exc}")
+
+        if not parser.has_section("properties"):
+            fail(f"Profile {path} is missing the [properties] section")
+        if not parser.has_section("filter"):
+            fail(f"Profile {path} is missing the [filter] section")
+
+        properties: dict[str, str] = {}
+        for raw_key, raw_value in parser.items("properties"):
+            key = raw_key.strip()
+            value = raw_value.strip()
+            if not key:
+                continue
+            if not PROFILE_KEY_RE.fullmatch(key):
+                fail(f"Invalid property name in profile: {key!r}")
+            if "\n" in value or "\r" in value:
+                fail(f"Property {key} has a multi-line value")
+            properties[key] = value
+
+        for key in sorted(properties):
+            if key in CFG_REMOVE_PROPERTIES:
+                warn(f"Ignoring emulator property {key} from the profile")
+                del properties[key]
+
+        if properties.get("ro.dalvik.vm.native.bridge"):
+            warn("Forcing ro.dalvik.vm.native.bridge to an empty value")
+        properties["ro.dalvik.vm.native.bridge"] = ""
+
+        missing = [key for key in REQUIRED_PROPERTIES if not properties.get(key)]
+        if missing:
+            fail("Profile is missing required properties: " + ", ".join(missing))
+
+        abi = properties["ro.product.cpu.abi"].lower()
+        if not abi.startswith("arm"):
+            fail(
+                "The profile must use an ARM ABI because the generated "
+                "/proc/cpuinfo is an ARM64 template"
+            )
+
+        for key in CMDLINE_PROPERTIES:
+            value = properties.get(key, "")
+            if not value or re.search(r"\s", value):
+                fail(
+                    f"Property {key} must be a non-empty value without whitespace "
+                    "because it is written to /proc/cmdline"
+                )
+
+        raw_keywords = parser.get("filter", "keywords", fallback="")
+        keywords: list[str] = []
+        seen: set[str] = set()
+        for item in re.split(r"[,\s]+", raw_keywords.strip()):
+            keyword = item.strip().lower()
+            if not keyword:
+                continue
+            if not KEYWORD_RE.fullmatch(keyword):
+                fail(
+                    f"Invalid filter keyword {keyword!r}; use letters, digits, "
+                    "dots, hyphens or underscores"
+                )
+            if keyword not in seen:
+                seen.add(keyword)
+                keywords.append(keyword)
+        if not keywords:
+            fail(f"Profile {path} has an empty filter keyword list")
+
+        cpuinfo_hardware = properties.get("ro.board.platform", "")
+        if parser.has_section("cpuinfo"):
+            configured = parser.get("cpuinfo", "hardware", fallback="").strip()
+            if configured:
+                cpuinfo_hardware = configured
+        if not cpuinfo_hardware:
+            cpuinfo_hardware = properties["ro.hardware"]
+
+        return cls(path, properties, keywords, cpuinfo_hardware)
+
+
+@dataclass
+class Environment:
+    workdir: Path
+    cfg: Path
+    template: Path
+    images_dir: Path
+    system_img: Path
+    vendor_img: Path
+    waydroid_bin: str | None
+    state_dir: Path
+    running: bool
+    mount_overlays: bool
+
+
+def _read_ini(path: Path) -> configparser.ConfigParser:
+    parser = configparser.ConfigParser(
+        interpolation=None,
+        strict=False,
+        empty_lines_in_values=False,
+    )
+    parser.optionxform = str  # type: ignore[assignment]
+    parser.read(path, encoding="utf-8")
+    if not parser.has_section("waydroid"):
+        fail(f"{path} does not contain a [waydroid] section")
+    return parser
+
+
+def _find_cfg(workdir_arg: str | None) -> Path:
+    if workdir_arg:
+        candidate = Path(workdir_arg).expanduser()
+        if not candidate.is_absolute():
+            candidate = Path.cwd() / candidate
+        cfg = candidate / "waydroid.cfg"
+        if not cfg.is_file():
+            fail(f"No waydroid.cfg in {candidate}")
+        return cfg.resolve()
+
+    for candidate in (
+        Path("/var/lib/waydroid/waydroid.cfg"),
+        Path("/var/lib/android/waydroid.cfg"),
+    ):
+        if candidate.is_file():
+            return candidate.resolve()
+    fail(
+        "Could not find waydroid.cfg under /var/lib/waydroid or "
+        "/var/lib/android; pass --workdir"
+    )
+
+
+def _find_config_template() -> Path:
+    for candidate in TEMPLATE_CANDIDATES:
+        if candidate.is_file():
+            return candidate
+    fail(
+        "Could not find Waydroid's config_base template. "
+        "Expected /usr/lib/waydroid/data/configs/config_base"
+    )
+
+
+def _find_image(images_dir: Path, stem: str) -> Path:
+    for suffix in (".img", ".raw"):
+        candidate = images_dir / f"{stem}{suffix}"
+        if candidate.is_file():
+            return candidate
+    return images_dir / f"{stem}.img"
+
+
+def _waydroid_running(workdir: Path) -> bool:
+    if os.path.ismount(workdir / "rootfs"):
+        return True
+    systemctl = shutil.which("systemctl")
+    if systemctl:
+        result = subprocess.run(
+            [systemctl, "is-active", "--quiet", "waydroid-container.service"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if result.returncode == 0:
+            return True
+    return False
+
+
+def _detect_environment(workdir_arg: str | None) -> Environment:
+    cfg = _find_cfg(workdir_arg)
+    workdir = cfg.parent
+    parser = _read_ini(cfg)
+
+    configured_images = parser.get("waydroid", "images_path", fallback="").strip()
+    if configured_images:
+        images_dir = Path(configured_images).expanduser()
+        if not images_dir.is_absolute():
+            images_dir = workdir / images_dir
+    else:
+        images_dir = workdir / "images"
+
+    overlays_raw = parser.get("waydroid", "mount_overlays", fallback="True").strip().lower()
+    mount_overlays = overlays_raw not in {"false", "0", "no", "off"}
+    template = _find_config_template()
+
+    return Environment(
+        workdir=workdir,
+        cfg=cfg,
+        template=template,
+        images_dir=images_dir,
+        system_img=_find_image(images_dir, "system"),
+        vendor_img=_find_image(images_dir, "vendor"),
+        waydroid_bin=shutil.which("waydroid"),
+        state_dir=workdir / ".waydroid-stealth",
+        running=_waydroid_running(workdir),
+        mount_overlays=mount_overlays,
+    )
+
+
+def _require_root() -> None:
+    if os.geteuid() != 0:
+        fail("Run this command as root, for example: sudo ./waydroid-stealth install")
+
+
+def _require_stopped(env: Environment) -> None:
+    if not env.running:
+        return
+    fail(
+        "Waydroid is running. Stop the Waydroid UI/session and the container "
+        "service before continuing, for example:\n"
+        "    waydroid session stop\n"
+        "    sudo systemctl stop waydroid-container.service"
+    )
+
+
+def atomic_write(
+    path: Path,
+    data: bytes,
+    mode: int | None = None,
+    uid: int | None = None,
+    gid: int | None = None,
+) -> None:
+    """Atomically replace a file, preserving the caller-provided metadata."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=".waydroid-stealth-", dir=str(path.parent)
+    )
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if mode is not None:
+            os.chmod(temp_path, mode)
+        if uid is not None and gid is not None:
+            os.chown(temp_path, uid, gid)
+        os.replace(temp_path, path)
+    except Exception:
+        try:
+            temp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+class State:
+    """Persistent backups for uninstall plus an in-memory rollback journal."""
+
+    VERSION = 1
+
+    def __init__(self, env: Environment, profile_path: Path) -> None:
+        self.env = env
+        self.profile_path = profile_path
+        self.dir = env.state_dir
+        self.dir_existed = self.dir.exists()
+        self.manifest_path = self.dir / "manifest.json"
+        self.manifest: dict = {
+            "version": self.VERSION,
+            "profile": str(profile_path),
+            "files": {},
+            "dirs": [],
+        }
+        self.originals: dict[str, dict] = {}
+        self.created_dirs_run: list[Path] = []
+
+        if self.dir_existed:
+            if not self.manifest_path.is_file():
+                fail(
+                    f"{self.dir} exists but {self.manifest_path.name} is missing; "
+                    "refusing to guess"
+                )
+            try:
+                loaded = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                fail(f"Could not read state file {self.manifest_path}: {exc}")
+            if loaded.get("version") != self.VERSION:
+                fail(f"Unsupported state version in {self.manifest_path}")
+            self.manifest = loaded
+            self.manifest.setdefault("files", {})
+            self.manifest.setdefault("dirs", [])
+
+    def _ensure_state_dir(self) -> None:
+        self.dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (self.dir / "backup").mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    def remember(self, path: Path) -> None:
+        key = str(path)
+        if key in self.originals:
+            return
+        existed = path.exists()
+        entry: dict = {"existed": existed}
+        if existed:
+            if not path.is_file():
+                fail(f"Refusing to replace non-regular file: {path}")
+            entry["data"] = path.read_bytes()
+            info_ = path.stat()
+            entry["mode"] = stat.S_IMODE(info_.st_mode)
+            entry["uid"] = info_.st_uid
+            entry["gid"] = info_.st_gid
+        self.originals[key] = entry
+
+    def persist(self, path: Path) -> None:
+        key = str(path)
+        if key in self.manifest["files"]:
+            return
+        self.remember(path)
+        original = self.originals[key]
+        self._ensure_state_dir()
+        backup_rel: str | None = None
+        if original["existed"]:
+            try:
+                relative = Path(key).relative_to("/")
+            except ValueError:
+                fail(f"Cannot store backup for relative path {key}")
+            backup_path = self.dir / "backup" / relative
+            backup_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            backup_path.write_bytes(original["data"])
+            os.chmod(backup_path, 0o600)
+            backup_rel = str(Path("backup") / relative)
+        self.manifest["files"][key] = {
+            "existed": original["existed"],
+            "backup": backup_rel,
+            "mode": original.get("mode"),
+            "uid": original.get("uid"),
+            "gid": original.get("gid"),
+        }
+
+    def ensure_parent(self, path: Path, persistent: bool = True) -> None:
+        missing: list[Path] = []
+        current = path.parent
+        while not current.exists():
+            missing.append(current)
+            if current == current.parent:
+                break
+            current = current.parent
+        for directory in reversed(missing):
+            directory.mkdir(mode=0o755, parents=False, exist_ok=True)
+            self.created_dirs_run.append(directory)
+            if persistent:
+                key = str(directory)
+                if key not in self.manifest["dirs"]:
+                    self.manifest["dirs"].append(key)
+
+    def write_bytes(
+        self,
+        path: Path,
+        data: bytes,
+        mode: int | None = None,
+        uid: int | None = None,
+        gid: int | None = None,
+        persistent: bool = True,
+    ) -> None:
+        self.ensure_parent(path, persistent=persistent)
+        self.remember(path)
+        if persistent:
+            self.persist(path)
+        original = self.originals[str(path)]
+        if mode is None:
+            mode = original.get("mode", 0o644) if original["existed"] else 0o644
+        if uid is None:
+            uid = original.get("uid", 0) if original["existed"] else 0
+        if gid is None:
+            gid = original.get("gid", 0) if original["existed"] else 0
+        atomic_write(path, data, mode, uid, gid)
+
+    def write_text(
+        self,
+        path: Path,
+        text: str,
+        mode: int | None = None,
+        uid: int | None = None,
+        gid: int | None = None,
+        persistent: bool = True,
+    ) -> None:
+        self.write_bytes(
+            path,
+            text.encode("utf-8", errors="surrogateescape"),
+            mode=mode,
+            uid=uid,
+            gid=gid,
+            persistent=persistent,
+        )
+
+    def save(self) -> None:
+        self._ensure_state_dir()
+        self.manifest["dirs"] = sorted(
+            set(self.manifest.get("dirs", [])),
+            key=lambda value: (value.count("/"), value),
+        )
+        payload = json.dumps(self.manifest, indent=2, sort_keys=True) + "\n"
+        atomic_write(
+            self.manifest_path,
+            payload.encode("utf-8"),
+            0o600,
+            0,
+            0,
+        )
+
+    def rollback_run(self) -> None:
+        for key, original in reversed(list(self.originals.items())):
+            path = Path(key)
+            if original["existed"]:
+                try:
+                    atomic_write(
+                        path,
+                        original["data"],
+                        original.get("mode"),
+                        original.get("uid"),
+                        original.get("gid"),
+                    )
+                except Exception as exc:  # pragma: no cover - emergency path
+                    warn(f"Could not roll back {path}: {exc}")
+            else:
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:  # pragma: no cover - emergency path
+                    warn(f"Could not remove {path}: {exc}")
+
+        for directory in sorted(
+            self.created_dirs_run, key=lambda p: len(p.parts), reverse=True
+        ):
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
+
+        if not self.dir_existed:
+            shutil.rmtree(self.dir, ignore_errors=True)
+
+    def restore_all(self) -> None:
+        for key, entry in self.manifest.get("files", {}).items():
+            path = Path(key)
+            if entry["existed"]:
+                backup_name = entry.get("backup")
+                if not backup_name:
+                    fail(f"State entry for {key} has no backup")
+                backup = self.dir / backup_name
+                if not backup.is_file():
+                    fail(f"Backup missing for {key}: {backup}")
+                atomic_write(
+                    path,
+                    backup.read_bytes(),
+                    entry.get("mode"),
+                    entry.get("uid"),
+                    entry.get("gid"),
+                )
+            else:
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+
+        for directory in sorted(
+            self.manifest.get("dirs", []),
+            key=lambda value: (value.count("/"), value),
+            reverse=True,
+        ):
+            try:
+                Path(directory).rmdir()
+            except OSError:
+                pass
+
+
+def _validate_section_key(key: str) -> None:
+    if not PROFILE_KEY_RE.fullmatch(key):
+        fail(f"Invalid configuration key: {key!r}")
+
+
+def update_ini_section(
+    text: str,
+    section: str,
+    updates: dict[str, str],
+    removals: set[str] | frozenset[str] = frozenset(),
+) -> str:
+    """Replace managed keys in an INI section while preserving everything else."""
+    for key in updates:
+        _validate_section_key(key)
+    for key in removals:
+        _validate_section_key(key)
+
+    lines = text.splitlines(keepends=True)
+    header = f"[{section}]"
+    start: int | None = None
+    end = len(lines)
+
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if start is None:
+            if stripped == header:
+                start = index
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            end = index
+            break
+
+    managed = set(updates) | set(removals)
+    if start is None:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        lines.append(f"\n{header}\n")
+        for key, value in updates.items():
+            lines.append(f"{key} = {value}\n")
+        return "".join(lines)
+
+    kept: list[str] = []
+    for line in lines[start + 1 : end]:
+        stripped = line.strip()
+        if stripped and not stripped.startswith(("#", ";")) and "=" in line:
+            key = line.split("=", 1)[0].strip()
+            if key in managed:
+                continue
+        kept.append(line)
+
+    if kept and not kept[-1].endswith("\n"):
+        kept[-1] += "\n"
+    added = [f"{key} = {value}\n" for key, value in updates.items()]
+    lines = lines[: start + 1] + kept + added + lines[end:]
+    return "".join(lines)
+
+
+def update_lxc_config(text: str, workdir: Path) -> str:
+    """Install idempotent proc spoof bind mounts in an LXC config file."""
+    source_cmdline = workdir / "fake_cmdline"
+    source_cpuinfo = workdir / "fake_cpuinfo"
+    entries = [
+        LXC_MARKER + "\n",
+        f"lxc.mount.entry = {source_cmdline} proc/cmdline none "
+        "bind,create=file,optional 0 0\n",
+        f"lxc.mount.entry = {source_cpuinfo} proc/cpuinfo none "
+        "bind,create=file,optional 0 0\n",
+    ]
+
+    lines: list[str] = []
+    for line in text.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped == LXC_MARKER or stripped.startswith("# waydroid-stealth:"):
+            continue
+        if stripped.startswith("lxc.mount.entry"):
+            rhs = line.split("=", 1)[1].strip() if "=" in line else ""
+            fields = rhs.split()
+            if len(fields) >= 2 and fields[1] in {
+                "proc/cmdline",
+                "proc/cpuinfo",
+            }:
+                continue
+        lines.append(line)
+
+    insert_at: int | None = None
+    for index, line in enumerate(lines):
+        if line.strip().startswith("lxc.mount.auto"):
+            insert_at = index + 1
+            break
+
+    if insert_at is None:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        lines.extend(entries)
+        return "".join(lines)
+
+    if insert_at > 0 and not lines[insert_at - 1].endswith("\n"):
+        lines[insert_at - 1] += "\n"
+    lines[insert_at:insert_at] = entries
+    return "".join(lines)
+
+
+def generate_fake_cmdline(properties: dict[str, str]) -> str:
+    bootmode = properties["ro.bootmode"]
+    pairs = [
+        ("hardware", properties["ro.hardware"]),
+        ("mode", bootmode),
+        ("bootloader", properties["ro.bootloader"]),
+        ("bootmode", bootmode),
+        ("serialno", properties["ro.serialno"]),
+        ("verifiedbootstate", properties["ro.boot.verifiedbootstate"]),
+        ("flash.locked", properties["ro.boot.flash.locked"]),
+    ]
+    return " ".join(f"androidboot.{key}={value}" for key, value in pairs)
+
+
+def generate_fake_cpuinfo(hardware: str) -> str:
+    features = (
+        "fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp "
+        "asimdhp cpuid asimdrdm lrcpc dcpop asimddp"
+    )
+    blocks: list[str] = []
+    for index in range(8):
+        variant = "0x4" if index < 4 else "0x1"
+        part = "0xd41" if index < 4 else "0xd05"
+        blocks.append(
+            f"processor\t: {index}\n"
+            "BogoMIPS\t: 38.40\n"
+            f"Features\t: {features}\n"
+            "CPU implementer\t: 0x41\n"
+            "CPU architecture: 8\n"
+            f"CPU variant\t: {variant}\n"
+            f"CPU part\t: {part}\n"
+            "CPU revision\t: 0\n"
+        )
+    return "\n".join(blocks) + f"\nHardware\t: {hardware}\n"
+
+
+def _case_pattern(keyword: str) -> str:
+    output: list[str] = ["*"]
+    for char in keyword:
+        if "a" <= char <= "z":
+            output.append(f"[{char.upper()}{char}]")
+        elif char in "\\*?[]":
+            output.append("\\" + char)
+        else:
+            output.append(char)
+    output.append("*")
+    return "".join(output)
+
+
+def generate_getprop_wrapper(keywords: list[str]) -> str:
+    patterns = "|".join(_case_pattern(keyword) for keyword in keywords)
+    return f"""#!/system/bin/sh
+# Generated wrapper. Do not edit.
+
+real_getprop() {{
+  if [ -x /system/bin/toolbox ]; then
+    /system/bin/toolbox getprop "$@"
+  elif [ -x /system/bin/toybox ]; then
+    /system/bin/toybox getprop "$@"
+  else
+    return 127
+  fi
+}}
+
+is_hidden() {{
+  case "$1" in
+    {patterns})
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}}
+
+uid_num="$(/system/bin/toybox id -u 2>/dev/null || /system/bin/toolbox id -u 2>/dev/null || id -u 2>/dev/null)"
+case "$uid_num" in
+  ''|*[!0-9]*)
+    real_getprop "$@"
+    exit $?
+    ;;
+esac
+
+if [ "$uid_num" -lt 10000 ]; then
+  real_getprop "$@"
+  exit $?
+fi
+
+if [ "$#" -gt 0 ]; then
+  for arg in "$@"; do
+    if is_hidden "$arg"; then
+      exit 0
+    fi
+  done
+  value="$(real_getprop "$@")"
+  if ! is_hidden "$value"; then
+    printf '%s\\n' "$value"
+  fi
+  exit 0
+fi
+
+real_getprop | while IFS= read -r line; do
+  if ! is_hidden "$line"; then
+    printf '%s\\n' "$line"
+  fi
+done
+"""
+
+
+def _has_scrub_term(text: str, keywords: list[str]) -> bool:
+    lowered = text.lower()
+    return any(keyword in lowered for keyword in keywords)
+
+
+def _partition_spoof_value(key: str, properties: dict[str, str]) -> str | None:
+    """Return an identity/build value derived from the main profile values."""
+    if key in properties:
+        return properties[key]
+
+    match = PRODUCT_PARTITION_KEY_RE.match(key)
+    if match:
+        field = match.group(2)
+        return properties.get(f"ro.product.{field}")
+
+    match = BUILD_PARTITION_KEY_RE.match(key)
+    if match:
+        field = match.group(2)
+        if field == "flavor":
+            return properties.get("ro.build.flavor") or (
+                f"{properties['ro.product.name']}-{properties['ro.build.type']}"
+            )
+        return properties.get(f"ro.build.{field}")
+
+    if key == "ro.build.flavor":
+        return properties.get("ro.build.flavor") or (
+            f"{properties['ro.product.name']}-{properties['ro.build.type']}"
+        )
+    return None
+
+
+def rewrite_build_prop(
+    data: bytes, properties: dict[str, str], keywords: list[str]
+) -> bytes:
+    """Update a build.prop, remove emulator properties, and scrub keywords."""
+    text = data.decode("utf-8", errors="surrogateescape")
+    lines = text.splitlines(keepends=True)
+
+    has_abi2 = False
+    for line in lines:
+        if line.lstrip().startswith("#") or "=" not in line:
+            continue
+        if line.split("=", 1)[0].strip() == "ro.product.cpu.abi2":
+            has_abi2 = True
+            break
+
+    output: list[str] = []
+    abi2_added = False
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            output.append(line)
+            continue
+        if stripped.startswith(("#", ";")):
+            if not _has_scrub_term(stripped, keywords):
+                output.append(line)
+            continue
+        if "=" not in line:
+            if not _has_scrub_term(stripped, keywords):
+                output.append(line)
+            continue
+
+        key, _value = line.split("=", 1)
+        key = key.strip()
+        newline = "\r\n" if line.endswith("\r\n") else "\n"
+
+        if key in EMULATOR_PROPERTIES:
+            continue
+
+        spoof_value = _partition_spoof_value(key, properties)
+        if spoof_value is not None:
+            output.append(f"{key}={spoof_value}{newline}")
+            if (
+                key == "ro.product.cpu.abi"
+                and not has_abi2
+                and not abi2_added
+                and properties.get("ro.product.cpu.abi2")
+            ):
+                output.append(
+                    f"ro.product.cpu.abi2={properties['ro.product.cpu.abi2']}{newline}"
+                )
+                abi2_added = True
+            continue
+
+        if _has_scrub_term(line, keywords):
+            continue
+        output.append(line)
+
+    return "".join(output).encode("utf-8", errors="surrogateescape")
+
+
+def patch_native_bridge_binary(data: bytes) -> tuple[bytes, int]:
+    """NUL the library name in waydroid-init so it sets an empty value."""
+    needle = b"libndk_translation.so"
+    patched = bytearray(data)
+    count = 0
+    position = 0
+    while True:
+        found = patched.find(needle, position)
+        if found < 0:
+            break
+        patched[found] = 0
+        count += 1
+        position = found + len(needle)
+    return bytes(patched), count
+
+
+def _detect_filesystem(image: Path) -> str | None:
+    try:
+        with image.open("rb") as handle:
+            handle.seek(1024)
+            magic = handle.read(4)
+            if magic == b"\xe2\xe1\xf5\xe0":
+                return "erofs"
+            handle.seek(0x438)
+            if handle.read(2) == b"\x53\xef":
+                return "ext4"
+    except OSError:
+        return None
+    return None
+
+
+def _mount_readonly(image: Path, mountpoint: Path) -> None:
+    fstype = _detect_filesystem(image)
+    attempts: list[list[str]] = []
+    if fstype:
+        attempts.append(
+            ["mount", "-t", fstype, "-o", "loop,ro", str(image), str(mountpoint)]
+        )
+    attempts.append(["mount", "-o", "loop,ro", str(image), str(mountpoint)])
+    errors: list[str] = []
+    for command in attempts:
+        result = run_command(command)
+        if result.returncode == 0:
+            return
+        stderr = (result.stderr or result.stdout or "").strip()
+        if stderr:
+            errors.append(stderr)
+    fail(
+        f"Could not mount {image} read-only"
+        + (": " + errors[-1] if errors else "")
+    )
+
+
+def _unmount(mountpoint: Path) -> None:
+    result = subprocess.run(
+        ["umount", str(mountpoint)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if result.returncode != 0:
+        subprocess.run(
+            ["umount", "-l", str(mountpoint)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        warn(f"Could not cleanly unmount {mountpoint}")
+
+
+def _process_build_props(
+    root: Path,
+    overlay_root: Path,
+    prefix: Path,
+    profile: Profile,
+    state: State,
+) -> int:
+    changed = 0
+    for directory, _dirnames, filenames in os.walk(root):
+        if "build.prop" not in filenames:
+            continue
+        source = Path(directory) / "build.prop"
+        if not source.is_file():
+            continue
+        relative = source.relative_to(root)
+        target = overlay_root / prefix / relative
+        original = source.read_bytes()
+        updated = rewrite_build_prop(
+            original, profile.properties, profile.keywords
+        )
+        if updated == original:
+            continue
+        source_stat = source.stat()
+        state.write_bytes(
+            target,
+            updated,
+            mode=stat.S_IMODE(source_stat.st_mode),
+            uid=source_stat.st_uid,
+            gid=source_stat.st_gid,
+            persistent=True,
+        )
+        changed += 1
+    return changed
+
+
+def _process_waydroid_init(
+    source: Path,
+    target: Path,
+    state: State,
+) -> int | None:
+    if not source.is_file():
+        return None
+    original = source.read_bytes()
+    patched, count = patch_native_bridge_binary(original)
+    if count == 0:
+        warn(f"Native-bridge string not found in {source}; leaving it alone")
+        return 0
+    source_stat = source.stat()
+    state.write_bytes(
+        target,
+        patched,
+        mode=stat.S_IMODE(source_stat.st_mode),
+        uid=source_stat.st_uid,
+        gid=source_stat.st_gid,
+        persistent=True,
+    )
+    return count
+
+
+def _process_images(env: Environment, profile: Profile, state: State) -> None:
+    for image in (env.system_img, env.vendor_img):
+        if not image.is_file():
+            fail(f"Waydroid image not found: {image}")
+
+    temp_root = Path(tempfile.mkdtemp(prefix="waydroid-stealth-"))
+    system_mount = temp_root / "system"
+    vendor_mount = temp_root / "vendor"
+    system_mount.mkdir(mode=0o700)
+    vendor_mount.mkdir(mode=0o700)
+    mounted: list[Path] = []
+    try:
+        _mount_readonly(env.system_img, system_mount)
+        mounted.append(system_mount)
+        _mount_readonly(env.vendor_img, vendor_mount)
+        mounted.append(vendor_mount)
+
+        overlay = env.workdir / "overlay"
+        system_props = _process_build_props(
+            system_mount, overlay, Path(""), profile, state
+        )
+        vendor_props = _process_build_props(
+            vendor_mount, overlay, Path("vendor"), profile, state
+        )
+        native = _process_waydroid_init(
+            vendor_mount / "bin" / "waydroid-init",
+            overlay / "vendor" / "bin" / "waydroid-init",
+            state,
+        )
+        info(
+            f"Patched {system_props} system and {vendor_props} vendor build.prop "
+            "overlays"
+        )
+        if native is None:
+            warn(
+                "vendor/bin/waydroid-init was not found; the image may use a "
+                "different native-bridge mechanism"
+            )
+        elif native == 0:
+            warn("No native-bridge string needed patching")
+        else:
+            info(f"Neutralized {native} native-bridge reference(s) in waydroid-init")
+    finally:
+        for mountpoint in reversed(mounted):
+            _unmount(mountpoint)
+        shutil.rmtree(temp_root, ignore_errors=True)
+
+
+def _run_upgrade(env: Environment) -> None:
+    if not env.waydroid_bin:
+        fail("The waydroid executable was not found in PATH")
+    info("Regenerating Waydroid configuration with 'waydroid upgrade --offline'")
+    result = run_command([env.waydroid_bin, "upgrade", "--offline"])
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        fail(
+            "waydroid upgrade --offline failed"
+            + (": " + detail if detail else "")
+        )
+
+
+def _persist_generated_files(env: Environment, state: State) -> None:
+    for path in sorted(
+        {
+            env.workdir / "waydroid_base.prop",
+            env.workdir / "waydroid.prop",
+            env.workdir / "lxc" / "waydroid" / "config",
+        }
+    ):
+        if path.is_file():
+            state.persist(path)
+            state.remember(path)
+
+
+def _ensure_generated_lxc_config(env: Environment, state: State) -> None:
+    generated = env.workdir / "lxc" / "waydroid" / "config"
+    if not generated.is_file():
+        return
+    text = generated.read_text(encoding="utf-8", errors="surrogateescape")
+    updated = update_lxc_config(text, env.workdir)
+    if updated != text:
+        state.write_text(generated, updated, persistent=True)
+
+
+def _write_profile_files(
+    env: Environment, profile: Profile, state: State
+) -> None:
+    state.write_text(
+        env.workdir / "fake_cmdline",
+        generate_fake_cmdline(profile.properties) + "\n",
+        mode=0o644,
+        persistent=True,
+    )
+    state.write_text(
+        env.workdir / "fake_cpuinfo",
+        generate_fake_cpuinfo(profile.cpuinfo_hardware),
+        mode=0o644,
+        persistent=True,
+    )
+
+    cfg_text = env.cfg.read_text(encoding="utf-8", errors="surrogateescape")
+    cfg_text = update_ini_section(
+        cfg_text, "waydroid", {"mount_overlays": "True"}, set()
+    )
+    cfg_text = update_ini_section(
+        cfg_text,
+        "properties",
+        profile.properties,
+        CFG_REMOVE_PROPERTIES,
+    )
+    state.write_text(env.cfg, cfg_text, persistent=True)
+
+    template_text = env.template.read_text(
+        encoding="utf-8", errors="surrogateescape"
+    )
+    state.write_text(
+        env.template,
+        update_lxc_config(template_text, env.workdir),
+        persistent=True,
+    )
+
+
+def _write_getprop(env: Environment, profile: Profile, state: State) -> None:
+    target = env.workdir / "overlay" / "system" / "bin" / "getprop"
+    state.write_text(
+        target,
+        generate_getprop_wrapper(profile.keywords),
+        mode=0o755,
+        uid=0,
+        gid=2000,
+        persistent=True,
+    )
+
+
+def _print_install_plan(env: Environment, profile: Profile) -> None:
+    info(f"Work directory: {env.workdir}")
+    info(f"Config: {env.cfg}")
+    info(f"Images: {env.system_img} and {env.vendor_img}")
+    info(f"LXC template: {env.template}")
+    info(f"Profile: {profile.path} ({len(profile.properties)} properties)")
+    info(f"Filter keywords: {', '.join(profile.keywords)}")
+    if env.state_dir.exists():
+        info(f"Existing state directory: {env.state_dir}")
+    if env.running:
+        warn(
+            "Waydroid is running; a real installation would require stopping "
+            "the UI/session and the container service first"
+        )
+    if not env.mount_overlays:
+        warn("mount_overlays is disabled; the installer would enable it")
+    if not env.waydroid_bin:
+        warn("The waydroid executable was not found in PATH")
+    for image in (env.system_img, env.vendor_img):
+        if not image.is_file():
+            warn(f"Image not found: {image}")
+    info("Dry run: no files, mounts, services or containers will be changed")
+    info("Would:")
+    print("    - write fake /proc/cmdline and /proc/cpuinfo files")
+    print("    - update waydroid.cfg with the device profile")
+    print("    - add proc bind mounts to the LXC config template")
+    print("    - run 'waydroid upgrade --offline'")
+    print("    - patch build.prop files extracted read-only from system/vendor images")
+    print("    - neutralize the native-bridge string in waydroid-init")
+    print("    - install the keyword-filtering getprop wrapper for app UIDs")
+
+
+def command_install(
+    env: Environment, profile_path: Path, dry_run: bool
+) -> int:
+    profile = Profile.load(profile_path)
+    if dry_run:
+        _print_install_plan(env, profile)
+        return 0
+
+    _require_root()
+    if not env.waydroid_bin:
+        fail("The waydroid executable was not found in PATH")
+    _require_stopped(env)
+    for image in (env.system_img, env.vendor_img):
+        if not image.is_file():
+            fail(f"Waydroid image not found: {image}")
+
+    state = State(env, profile_path)
+    try:
+        _persist_generated_files(env, state)
+        _write_profile_files(env, profile, state)
+        _run_upgrade(env)
+        _ensure_generated_lxc_config(env, state)
+        _process_images(env, profile, state)
+        _write_getprop(env, profile, state)
+        state.save()
+    except BaseException:
+        state.rollback_run()
+        raise
+
+    success("Installed Waydroid Stealth configuration")
+    print("    Start the Waydroid container and session, then verify with:")
+    print(f"        sudo ./{PROGRAM} verify")
+    return 0
+
+
+def _print_uninstall_plan(env: Environment, state: State) -> int:
+    files = state.manifest.get("files", {})
+    info(f"Work directory: {env.workdir}")
+    info(f"State directory: {state.dir}")
+    info(f"Tracked files: {len(files)}")
+    for key in sorted(files):
+        entry = files[key]
+        info(
+            ("restore " if entry.get("existed") else "remove  ") + key
+        )
+    info("Dry run: no files, mounts, services or containers will be changed")
+    return 0
+
+
+def command_uninstall(
+    env: Environment, profile_path: Path, dry_run: bool
+) -> int:
+    del profile_path
+    if not env.state_dir.exists():
+        if dry_run:
+            info("Waydroid Stealth is not installed (no state directory)")
+            return 1
+        fail("Waydroid Stealth is not installed (no state directory)")
+    state = State(env, env.state_dir)
+    if dry_run:
+        return _print_uninstall_plan(env, state)
+
+    _require_root()
+    if not env.waydroid_bin:
+        fail("The waydroid executable was not found in PATH")
+    _require_stopped(env)
+
+    state.restore_all()
+    _run_upgrade(env)
+    shutil.rmtree(state.dir, ignore_errors=True)
+    success("Uninstalled Waydroid Stealth; restored backed-up files")
+    print("    Start the Waydroid container and session when ready.")
+    return 0
+
+
+def _check(condition: bool, message: str, failures: list[str]) -> None:
+    if condition:
+        print(f"  [OK]   {message}")
+    else:
+        print(f"  [FAIL] {message}")
+        failures.append(message)
+
+
+def _read_cfg_values(cfg: Path) -> configparser.ConfigParser:
+    parser = configparser.ConfigParser(
+        interpolation=None,
+        strict=False,
+        empty_lines_in_values=False,
+    )
+    parser.optionxform = str  # type: ignore[assignment]
+    parser.read(cfg, encoding="utf-8")
+    return parser
+
+
+def command_verify(env: Environment, profile_path: Path) -> int:
+    profile = Profile.load(profile_path)
+    failures: list[str] = []
+    info(f"Verifying {env.workdir}")
+    if not env.state_dir.exists():
+        warn("No state directory found; the hardened configuration is not installed")
+        return 1
+    try:
+        state = State(env, env.state_dir)
+    except StealthError as exc:
+        warn(str(exc))
+        return 1
+    del state
+
+    parser = _read_cfg_values(env.cfg)
+    if not parser.has_section("properties"):
+        fail("waydroid.cfg has no [properties] section")
+    cfg_props = {
+        key.strip(): value.strip()
+        for key, value in parser.items("properties")
+    }
+    for key, value in profile.properties.items():
+        if key == "ro.dalvik.vm.native.bridge":
+            _check(cfg_props.get(key, "") == "", f"cfg {key} is empty", failures)
+        else:
+            _check(cfg_props.get(key) == value, f"cfg {key}", failures)
+    for key in CFG_REMOVE_PROPERTIES:
+        _check(key not in cfg_props, f"cfg has no {key}", failures)
+
+    _check(
+        env.mount_overlays,
+        "mount_overlays is enabled",
+        failures,
+    )
+    _check(
+        (env.workdir / "fake_cmdline").is_file(),
+        "fake /proc/cmdline source exists",
+        failures,
+    )
+    fake_cpuinfo = env.workdir / "fake_cpuinfo"
+    _check(fake_cpuinfo.is_file(), "fake /proc/cpuinfo source exists", failures)
+    if fake_cpuinfo.is_file():
+        cpuinfo = fake_cpuinfo.read_text(encoding="utf-8", errors="replace")
+        _check(
+            "Intel" not in cpuinfo and "GenuineIntel" not in cpuinfo,
+            "fake /proc/cpuinfo has no Intel markers",
+            failures,
+        )
+
+    for path, label in (
+        (env.template, "LXC template"),
+        (
+            env.workdir / "lxc" / "waydroid" / "config",
+            "generated LXC config",
+        ),
+    ):
+        if not path.is_file():
+            if label == "generated LXC config":
+                continue
+            _check(False, f"{label} exists", failures)
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        _check(LXC_MARKER in text, f"{label} has proc spoof mounts", failures)
+
+    getprop = env.workdir / "overlay" / "system" / "bin" / "getprop"
+    _check(getprop.is_file(), "getprop wrapper exists", failures)
+    if getprop.is_file():
+        _check(
+            os.access(getprop, os.X_OK),
+            "getprop wrapper is executable",
+            failures,
+        )
+        wrapper_text = getprop.read_text(encoding="utf-8", errors="replace")
+        _check(
+            "uid_num" in wrapper_text and "is_hidden" in wrapper_text,
+            "getprop wrapper filters app UIDs",
+            failures,
+        )
+
+    init_path = (
+        env.workdir / "overlay" / "vendor" / "bin" / "waydroid-init"
+    )
+    if init_path.is_file():
+        _check(
+            b"libndk_translation.so" not in init_path.read_bytes(),
+            "waydroid-init native-bridge string is neutralized",
+            failures,
+        )
+    else:
+        warn(
+            "No patched vendor/bin/waydroid-init overlay; this image may use "
+            "another native-bridge mechanism"
+        )
+
+    overlay_build_props = list(
+        (env.workdir / "overlay").glob("**/build.prop")
+    )
+    _check(
+        bool(overlay_build_props),
+        "build.prop overlay files exist",
+        failures,
+    )
+    for path in overlay_build_props:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for property_name in (
+            "ro.dalvik.vm.native.bridge",
+            "ro.enable.native.bridge.exec",
+        ):
+            if property_name in text:
+                _check(
+                    False,
+                    f"{path} has no {property_name}",
+                    failures,
+                )
+        if "libndk_translation.so" in text:
+            _check(False, f"{path} has no native-bridge library", failures)
+        for keyword in profile.keywords:
+            if keyword in text.lower():
+                _check(
+                    False,
+                    f"{path} has no filter keyword {keyword!r}",
+                    failures,
+                )
+
+    if env.running and os.geteuid() == 0 and env.waydroid_bin:
+        info("Runtime checks")
+        runtime_cases = [
+            (
+                ["getprop", "ro.product.model"],
+                profile.properties["ro.product.model"],
+                "runtime ro.product.model",
+            ),
+            (
+                ["getprop", "ro.product.cpu.abi"],
+                profile.properties["ro.product.cpu.abi"],
+                "runtime ro.product.cpu.abi",
+            ),
+            (
+                ["getprop", "ro.dalvik.vm.native.bridge"],
+                "",
+                "runtime native bridge is empty",
+            ),
+        ]
+        for arguments, expected, label in runtime_cases:
+            result = run_command(
+                [env.waydroid_bin, "shell", "--"] + arguments
+            )
+            value = (result.stdout or "").strip()
+            _check(
+                result.returncode == 0 and value == expected,
+                label,
+                failures,
+            )
+        result = run_command(
+            [env.waydroid_bin, "shell", "--", "cat", "/proc/cmdline"]
+        )
+        cmdline = (result.stdout or "").strip()
+        _check(
+            result.returncode == 0
+            and f"androidboot.hardware={profile.properties['ro.hardware']}"
+            in cmdline,
+            "runtime /proc/cmdline is spoofed",
+            failures,
+        )
+        result = run_command(
+            [env.waydroid_bin, "shell", "--", "cat", "/proc/cpuinfo"]
+        )
+        cpuinfo = (result.stdout or "").lower()
+        _check(
+            result.returncode == 0
+            and "intel" not in cpuinfo
+            and "processor" in cpuinfo,
+            "runtime /proc/cpuinfo is spoofed",
+            failures,
+        )
+    elif env.running:
+        warn("Skipping runtime checks; run verify as root while Waydroid is running")
+    else:
+        info("Waydroid is not running; skipping runtime checks")
+
+    if failures:
+        print(f"\n{len(failures)} check(s) failed")
+        return 1
+    success("All checks passed")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--profile",
+        default=None,
+        help=f"device profile file (default: {DEFAULT_PROFILE})",
+    )
+    common.add_argument(
+        "--workdir",
+        default=None,
+        help="Waydroid work directory containing waydroid.cfg",
+    )
+    common.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print the plan without changing anything",
+    )
+
+    parser = argparse.ArgumentParser(
+        prog=PROGRAM,
+        description=(
+            "Harden a Waydroid environment against app-side emulator/container "
+            "detection."
+        ),
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {VERSION}",
+    )
+    parser.add_argument(
+        "--profile",
+        dest="global_profile",
+        metavar="PROFILE",
+        default=None,
+        help=f"device profile file (default: {DEFAULT_PROFILE})",
+    )
+    parser.add_argument(
+        "--workdir",
+        dest="global_workdir",
+        metavar="WORKDIR",
+        default=None,
+        help="Waydroid work directory containing waydroid.cfg",
+    )
+    parser.add_argument(
+        "--dry-run",
+        dest="global_dry_run",
+        action="store_true",
+        help="print the plan without changing anything",
+    )
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers.add_parser(
+        "install",
+        parents=[common],
+        help="install or refresh the profile and overlay files",
+    )
+    uninstall = subparsers.add_parser(
+        "uninstall",
+        parents=[common],
+        help="restore files backed up by install",
+    )
+    uninstall.set_defaults(command="uninstall")
+    verify = subparsers.add_parser(
+        "verify",
+        parents=[common],
+        help="check the installed files and, if running, the Android runtime",
+    )
+    verify.set_defaults(command="verify")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    profile_value = args.profile or args.global_profile
+    workdir_value = args.workdir or args.global_workdir
+    dry_run = bool(args.dry_run or args.global_dry_run)
+    profile_path = (
+        Path(profile_value).expanduser()
+        if profile_value
+        else DEFAULT_PROFILE
+    )
+    if not profile_path.is_absolute():
+        profile_path = (Path.cwd() / profile_path).resolve()
+
+    try:
+        env = _detect_environment(workdir_value)
+        if args.command == "install":
+            return command_install(env, profile_path, dry_run)
+        if args.command == "uninstall":
+            return command_uninstall(env, profile_path, dry_run)
+        if args.command == "verify":
+            return command_verify(env, profile_path)
+        fail(f"Unknown command: {args.command}")
+    except StealthError as exc:
+        print(f"[-] {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\n[-] Interrupted", file=sys.stderr)
+        return 130
+    except PermissionError as exc:
+        print(f"[-] Permission denied: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"[-] System error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
